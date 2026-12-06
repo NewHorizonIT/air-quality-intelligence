@@ -2,17 +2,18 @@
 api/main.py — FastAPI backend cho Air Quality Intelligence Demo.
 
 Luồng dữ liệu khi khởi động:
-  1. Load models/lgbm_exp3_best.pkl (LightGBM tốt nhất, Optuna-tuned, 25 features)
-  2. Đọc data/features/test.parquet (Q4-2025, 4 622 rows × 31 cols)
-  3. Chạy model.predict() cho toàn bộ test set → lưu vào df["predicted"]
-  4. Khởi tạo shap.TreeExplainer một lần để tái dùng per request
+  1. Load models/lgbm_exp3_best.pkl (LightGBM tốt nhất, Optuna-tuned, 29 features)
+  2. Load models/target_scaler.pkl  (RobustScaler dùng để inverse-transform output)
+  3. Đọc data/features/test.parquet (Q4-2025)
+  4. Chạy model.predict() → inverse_transform(scaler) → µg/m³ → lưu vào df["predicted"]
+  5. Khởi tạo shap.TreeExplainer một lần để tái dùng per request
 
 POST /api/predict có 2 đường:
   - Fast path   : (station, date) có trong test.parquet → dùng pre-computed features
   - Live path   : (station, date) KHÔNG trong test.parquet → gọi api/live.py:
-                    * OpenAQ API → 31 ngày PM2.5 lịch sử
+                    * OpenAQ API → 62 ngày PM2.5 lịch sử
                     * Open-Meteo ERA5 → weather cho ngày đó
-                    * Tính 25 features on-the-fly → model.predict() → SHAP
+                    * Tính 29 features on-the-fly → model.predict() → SHAP
 
 Chạy:
   uvicorn api.main:app --reload --port 8000
@@ -36,41 +37,79 @@ from api.live import build_live_features, get_sensor_map
 logger = logging.getLogger(__name__)
 
 # ── Đường dẫn tệp ──────────────────────────────────────────────────────────
-ROOT       = Path(__file__).resolve().parent.parent
-MODEL_PATH = ROOT / "models" / "lgbm_exp3_best.pkl"
-TEST_PATH  = ROOT / "data" / "features" / "test.parquet"
+ROOT         = Path(__file__).resolve().parent.parent
+MODEL_PATH   = ROOT / "models" / "lgbm_exp3_best.pkl"
+SCALER_PATH  = ROOT / "models" / "target_scaler.pkl"
+TEST_PATH    = ROOT / "data" / "features" / "test.parquet"
 
-# ── Danh sách features theo đúng thứ tự model kỳ vọng ────────────────────
-# Thứ tự này phải khớp hoàn toàn với model.feature_name_ khi training
-# (xem src/models/train_lgbm.py — danh sách ALL_FEATS Exp3)
+# ── Danh sách 32 features theo đúng thứ tự model kỳ vọng ─────────────────
+# Phải khớp với EXPERIMENTS["exp3"] trong src/models/train_lgbm.py
 MODEL_FEATS = [
-    # Temporal lag: PM2.5 của 1, 2, 3, 7 ngày trước
-    "pm25_lag1", "pm25_lag2", "pm25_lag3", "pm25_lag7",
-    # Rolling statistics: mean 7/14/30 ngày, std 7/14 ngày
-    "pm25_roll7_mean", "pm25_roll14_mean", "pm25_roll30_mean",
+    # Temporal lag (5)
+    "pm25_lag1", "pm25_lag2", "pm25_lag3", "pm25_lag7", "pm25_lag14",
+    # Rolling mean (4)
+    "pm25_roll7_mean", "pm25_roll14_mean", "pm25_roll30_mean", "pm25_roll60_mean",
+    # Rolling std (2)
     "pm25_roll7_std", "pm25_roll14_std",
-    # Cyclical temporal encoding (tháng & ngày trong tuần)
+    # Rolling max (1)
+    "pm25_roll7_max",
+    # Rate of change (2)
+    "pm25_delta1", "pm25_delta7",
+    # Cyclical temporal encoding
     "month_sin", "month_cos", "dow_sin", "dow_cos",
-    # Season dummies (autumn là baseline — bị drop khi training)
+    # Season dummies (autumn là baseline)
     "season_winter", "season_spring", "season_monsoon",
-    # Weather features từ Open-Meteo ERA5
+    # Diwali asymmetric features
+    "diwali_countdown", "diwali_fallout",
+    # City-wide background signal
+    "city_pm25_lag1",
+    # Weather features (ngày D)
     "temperature", "wind_speed", "wind_direction",
     "precipitation", "humidity", "et0",
+    "blh",
+    # Derived weather
+    "ventilation_coeff", "is_stagnant", "is_low_blh",
     # Industrial proximity features (static per station)
     "dist_nearest_plant_km", "capacity_weighted_dist", "n_plants_50km",
+    # Anomaly flag
+    "covid_lockdown",
+    # Next-day weather forecast (ngày D+1)
+    "wind_speed_nextday", "precipitation_nextday", "temperature_nextday",
+    # Stubble burning seasonal features
+    "stubble_wind", "stubble_season",
 ]
 
-# ── Ngưỡng AQI (phải khớp với web/src/utils/levels.js) ───────────────────
+# ── Ngưỡng AQI — phải khớp với evaluate.py::add_pm25_level() ────────────
 def _level(pm25: float) -> str:
-    """
-    Chuyển giá trị PM2.5 (µg/m³) thành chuỗi mức độ AQI 5 bậc.
-    Ngưỡng lấy từ dự án (không phải thang US-AQI chuẩn).
-    """
-    if pm25 <= 30:   return "Good"
-    if pm25 <= 60:   return "Moderate"
-    if pm25 <= 120:  return "Unhealthy"
-    if pm25 <= 250:  return "Very Unhealthy"
+    """PM2.5 (µg/m³) → nhãn 5 bậc, dùng ngưỡng WHO 2021."""
+    if pm25 <= 15:   return "Good"
+    if pm25 <= 35:   return "Moderate"
+    if pm25 <= 75:   return "Unhealthy"
+    if pm25 <= 150:  return "Very Unhealthy"
     return "Hazardous"
+
+
+# ── Per-season MAE (µg/m³) dùng làm confidence interval ─────────────────
+# Nguồn: evaluation_report.csv từ lgbm_exp3_best trên split mới (1a)
+# Monsoon từ val set, Autumn/Winter từ test set (Q4-2025)
+# Spring ước tính từ dữ liệu cũ (không có trong test/val hiện tại)
+_SEASON_MAE: dict[str, float] = {
+    "Winter":  52.0,   # Dec–Feb, peak pollution
+    "Spring":  23.0,   # Mar–May, estimate from prior evaluation
+    "Monsoon": 10.0,   # Jun–Sep, clean season
+    "Autumn":  43.0,   # Oct–Nov, Diwali + post-monsoon
+}
+
+def _season_from_month(month: int) -> str:
+    if month in (12, 1, 2):    return "Winter"
+    if month in (3, 4, 5):     return "Spring"
+    if month in (6, 7, 8, 9):  return "Monsoon"
+    return "Autumn"
+
+def _confidence_interval(predicted_pm25: float, month: int) -> tuple[float, float]:
+    """MAE-based CI cho prediction, lấy per-season MAE thay vì giá trị cứng."""
+    mae = _SEASON_MAE.get(_season_from_month(month), 46.0)
+    return round(max(0.0, predicted_pm25 - mae), 1), round(predicted_pm25 + mae, 1)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -81,14 +120,18 @@ print("[api] Loading lgbm_exp3_best.pkl …")
 with open(MODEL_PATH, "rb") as fh:
     _model = pickle.load(fh)
 
+print("[api] Loading target_scaler.pkl …")
+with open(SCALER_PATH, "rb") as fh:
+    _scaler = pickle.load(fh)
+
 print("[api] Reading data/features/test.parquet …")
 _df = pd.read_parquet(TEST_PATH)
 _df["date"] = pd.to_datetime(_df["date"])
 
 # Pre-compute predictions cho toàn bộ test set.
-# "predicted" = next-day PM2.5 forecast của lgbm_exp3_best.
-# bool columns (season_*) tự động cast sang float64 khi gọi .values
-_df["predicted"] = _model.predict(_df[MODEL_FEATS])
+# Model output ở scaled space (RobustScaler) → inverse_transform → µg/m³, clip ≥ 0.
+_raw = _model.predict(_df[MODEL_FEATS].astype(float))
+_df["predicted"] = _scaler.inverse_transform(_raw.reshape(-1, 1)).ravel().clip(0)
 
 # SHAP explainer khởi tạo 1 lần — TreeExplainer nhanh hơn KernelExplainer
 # vì khai thác cấu trúc cây nội tại của LightGBM.
@@ -267,8 +310,10 @@ def predict(req: PredictRequest):
         row = rows.iloc[0]
         # astype(float) cast bool columns (season_*) → 0.0/1.0
         X = row[MODEL_FEATS].values.reshape(1, -1).astype(float)
-        predicted_pm25 = float(_model.predict(X)[0])
-        shap_vals      = _explainer.shap_values(X)[0]
+        predicted_pm25 = float(
+            _scaler.inverse_transform(_model.predict(X).reshape(-1, 1)).ravel().clip(0)[0]
+        )
+        shap_vals = _explainer.shap_values(X)[0]
         return _build_predict_response(
             station        = req.station,
             date_str       = req.date,
@@ -308,8 +353,10 @@ def predict(req: PredictRequest):
         dtype=float,
     ).reshape(1, -1)
 
-    predicted_pm25 = float(_model.predict(X)[0])
-    shap_vals      = _explainer.shap_values(X)[0]
+    predicted_pm25 = float(
+        _scaler.inverse_transform(_model.predict(X).reshape(-1, 1)).ravel().clip(0)[0]
+    )
+    shap_vals = _explainer.shap_values(X)[0]
 
     return _build_predict_response(
         station        = req.station,
@@ -336,13 +383,15 @@ def _build_predict_response(
     actual_pm25 = None khi là live prediction.
     is_live = True để UI hiển thị badge "Live" thay vì "Test Set".
     """
-    # SHAP: sort by |value| desc, top-10
+    # SHAP values ở scaled space (RobustScaler) → đổi sang µg/m³ bằng cách nhân IQR.
+    # Giống cách interpret.py xử lý: shap_values * scaler.scale_[0]
+    shap_scale = float(_scaler.scale_[0])
     shap_items = sorted(
         [
             {
                 "feature":       feat,
-                "value":         round(float(sv), 3),      # contribution in µg/m³
-                "feature_value": round(float(X[0, i]), 3), # actual feature value
+                "value":         round(float(sv) * shap_scale, 3),  # µg/m³
+                "feature_value": round(float(X[0, i]), 3),
             }
             for i, (feat, sv) in enumerate(zip(MODEL_FEATS, shap_vals))
         ],
@@ -350,16 +399,18 @@ def _build_predict_response(
         reverse=True,
     )[:10]
 
-    # Confidence interval ± MAE (Exp3 test MAE ≈ 10 µg/m³)
-    MAE = 10.0
+    # Per-season confidence interval thay vì giá trị cứng ±10
+    req_month = pd.to_datetime(date_str).month
+    ci_low, ci_high = _confidence_interval(predicted_pm25, req_month)
+
     return {
         "station":         station,
         "date":            date_str,
         "predicted_pm25":  round(predicted_pm25, 1),
         "actual_pm25":     round(actual_pm25, 1) if actual_pm25 is not None else None,
         "level":           _level(predicted_pm25),
-        "confidence_low":  round(max(0.0, predicted_pm25 - MAE), 1),
-        "confidence_high": round(predicted_pm25 + MAE, 1),
+        "confidence_low":  ci_low,
+        "confidence_high": ci_high,
         "shap_values":     shap_items,
         # Badge: "test_set" hiện "(Q4-2025)" | "live" hiện "(Real-time)"
         "source":          "live" if is_live else "test_set",

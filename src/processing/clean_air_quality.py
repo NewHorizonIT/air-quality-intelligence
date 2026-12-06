@@ -11,6 +11,7 @@ Pipeline:
     2. Drop value < 0
     3. Apply outlier caps
     4. Aggregate to daily mean per (location, date, parameter)
+    4.5 City-relative outlier filter: drop if value > k × city_median (per date+param)
     5. Add WHO exceedance labels
     6. Cross-station suspicious flag (soft flag, no drops)
 
@@ -68,6 +69,19 @@ WHO_THRESHOLDS = {
 
 SPATIAL_THRESHOLD_KM = 5.0
 RATIO_THRESHOLD = 5.0
+
+# City-relative outlier filter: drop rows where value > K × city_median on that day.
+# Floor prevents over-filtering on genuinely clean days (e.g., monsoon PM2.5 ~ 15 µg/m³
+# where k×floor still gives a reasonable ceiling).
+CITY_RELATIVE_K = 4.0
+CITY_RELATIVE_FLOOR: dict[str, float] = {
+    "pm25": 20.0,
+    "pm10": 50.0,
+    "no2":  15.0,
+    "o3":   30.0,
+    "so2":  10.0,
+    "co":  500.0,
+}
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -185,6 +199,28 @@ def main():
         .agg(value=("value", "mean"), unit=("unit", "first"))
     )
     logger.info(f"  After daily aggregation: {len(df):,} rows")
+
+    # 4.5. City-relative outlier filter
+    city_median = (
+        df.groupby(["date", "parameter"])["value"]
+        .median()
+        .rename("_city_median")
+    )
+    df = df.join(city_median, on=["date", "parameter"])
+    floor_series = df["parameter"].map(CITY_RELATIVE_FLOOR).fillna(0.0)
+    df["_ref"] = df["_city_median"].clip(lower=floor_series)
+    outlier_mask = df["value"] > CITY_RELATIVE_K * df["_ref"]
+    n_outliers = outlier_mask.sum()
+    if n_outliers:
+        dropped_detail = (
+            df[outlier_mask]
+            .groupby("location_name")
+            .size()
+            .sort_values(ascending=False)
+        )
+        logger.info(f"  City-relative filter (k={CITY_RELATIVE_K}): -{n_outliers} rows")
+        logger.info(f"    Top offenders:\n{dropped_detail.head(5).to_string()}")
+    df = df[~outlier_mask].drop(columns=["_city_median", "_ref"])
 
     # 5. WHO exceedance label
     df["who_threshold"] = df["parameter"].map(WHO_THRESHOLDS)

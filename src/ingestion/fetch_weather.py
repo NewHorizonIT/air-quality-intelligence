@@ -12,7 +12,7 @@ Output:
 
 Columns: date, location_name, latitude, longitude,
          temperature, wind_speed, wind_direction, precipitation,
-         humidity, boundary_layer_height
+         humidity, et0, blh
 """
 
 import json
@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 ROOT = Path(__file__).parents[2]
 CACHE_DIR = ROOT / "data" / ".cache"
 EXTERNAL_DIR = ROOT / "data" / "external"
-DATE_FROM = "2022-01-01"
+DATE_FROM = "2018-01-01"
 DATE_TO = "2025-12-31"
 
 OM_URL = "https://archive-api.open-meteo.com/v1/era5"
@@ -52,7 +52,8 @@ DAILY_VARS = [
 
 # Hourly variables, aggregated to daily mean
 HOURLY_VARS = [
-    "relative_humidity_2m",  # → humidity
+    "relative_humidity_2m",   # → humidity  (index 0)
+    "boundary_layer_height",  # → blh       (index 1)
 ]
 
 
@@ -113,13 +114,17 @@ def fetch_station(
     )
     df_h = pd.DataFrame(
         {
-            "date": pd.to_datetime(hourly_dates).normalize(),
+            "date":     pd.to_datetime(hourly_dates).normalize(),
             "humidity": hourly.Variables(0).ValuesAsNumpy(),
+            "blh":      hourly.Variables(1).ValuesAsNumpy(),
         }
     )
-    humidity_daily = df_h.groupby("date", as_index=False)["humidity"].mean()
+    hourly_daily = df_h.groupby("date", as_index=False).agg(
+        humidity=("humidity", "mean"),
+        blh=("blh", "mean"),
+    )
 
-    df = df.merge(humidity_daily, on="date", how="left")
+    df = df.merge(hourly_daily, on="date", how="left")
     df["location_name"] = name
     df["latitude"] = lat
     df["longitude"] = lon
@@ -136,6 +141,7 @@ def fetch_station(
             "precipitation",
             "humidity",
             "et0",
+            "blh",
         ]
     ]
 

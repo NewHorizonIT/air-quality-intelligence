@@ -16,6 +16,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.preprocessing import RobustScaler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,15 +39,23 @@ plt.rcParams.update({
 })
 
 TEMPORAL = [
-    "pm25_lag1", "pm25_lag2", "pm25_lag3", "pm25_lag7",
-    "pm25_roll7_mean", "pm25_roll14_mean", "pm25_roll30_mean",
+    "pm25_lag1", "pm25_lag2", "pm25_lag3", "pm25_lag7", "pm25_lag14",
+    "pm25_roll7_mean", "pm25_roll14_mean", "pm25_roll30_mean", "pm25_roll60_mean",
     "pm25_roll7_std",  "pm25_roll14_std",
+    "pm25_roll7_max",
+    "pm25_delta1", "pm25_delta7",
     "month_sin", "month_cos", "dow_sin", "dow_cos",
     "season_winter", "season_spring", "season_monsoon",
+    "diwali_countdown", "diwali_fallout",
+    "city_pm25_lag1",
 ]
-WEATHER    = ["temperature", "wind_speed", "wind_direction", "precipitation", "humidity", "et0"]
+WEATHER    = ["temperature", "wind_speed", "wind_direction", "precipitation", "humidity", "et0",
+              "blh", "ventilation_coeff", "is_stagnant", "is_low_blh"]
 INDUSTRIAL = ["dist_nearest_plant_km", "capacity_weighted_dist", "n_plants_50km"]
-ALL_FEATS  = TEMPORAL + WEATHER + INDUSTRIAL
+ANOMALY    = ["covid_lockdown"]
+NEXT_DAY   = ["wind_speed_nextday", "precipitation_nextday", "temperature_nextday"]
+SEASONAL   = ["stubble_wind", "stubble_season"]
+ALL_FEATS  = TEMPORAL + WEATHER + INDUSTRIAL + ANOMALY + NEXT_DAY + SEASONAL
 
 WHO_PM25 = 15.0
 
@@ -65,6 +74,16 @@ SEASON_COLORS = {"Winter": "#4a90d9", "Spring": "#5ab26e", "Monsoon": "#e6ac2a",
 def load_model(name: str):
     with open(MODELS_DIR / f"{name}.pkl", "rb") as f:
         return pickle.load(f)
+
+
+def load_scaler() -> RobustScaler:
+    with open(MODELS_DIR / "target_scaler.pkl", "rb") as f:
+        return pickle.load(f)
+
+
+def inv_pred(model, X: pd.DataFrame, scaler: RobustScaler) -> np.ndarray:
+    scaled = model.predict(X)
+    return scaler.inverse_transform(scaled.reshape(-1, 1)).ravel().clip(0)
 
 
 def metrics(y_true, y_pred) -> dict:
@@ -94,11 +113,11 @@ def add_pm25_level(df: pd.DataFrame) -> pd.DataFrame:
 
 # ── 1. Overall metrics ─────────────────────────────────────────────────────────
 
-def evaluate_overall(val: pd.DataFrame, test: pd.DataFrame, model) -> list[dict]:
+def evaluate_overall(val: pd.DataFrame, test: pd.DataFrame, model, scaler) -> list[dict]:
     rows = []
     for split_name, df in [("val", val), ("test", test)]:
         y_true = df["pm25_target"].values
-        y_pred = model.predict(df[ALL_FEATS])
+        y_pred = inv_pred(model, df[ALL_FEATS], scaler)
         m = metrics(y_true, y_pred)
         rows.append({"split": split_name, "group": "overall", "subgroup": "all", **m})
         logger.info(f"  {split_name} overall — MAE={m['MAE']}  RMSE={m['RMSE']}  R²={m['R2']}")
@@ -107,11 +126,11 @@ def evaluate_overall(val: pd.DataFrame, test: pd.DataFrame, model) -> list[dict]
 
 # ── 2. By season ───────────────────────────────────────────────────────────────
 
-def evaluate_by_season(val: pd.DataFrame, test: pd.DataFrame, model) -> list[dict]:
+def evaluate_by_season(val: pd.DataFrame, test: pd.DataFrame, model, scaler) -> list[dict]:
     rows = []
     for split_name, df in [("val", val), ("test", test)]:
         df = add_season(df)
-        y_pred_all = model.predict(df[ALL_FEATS])
+        y_pred_all = inv_pred(model, df[ALL_FEATS], scaler)
         df = df.copy()
         df["y_pred"] = y_pred_all
         for season in SEASON_ORDER:
@@ -158,11 +177,11 @@ def plot_by_season(rows: list[dict]):
 LEVEL_ORDER = ["Good", "Moderate", "Unhealthy", "Very Unhealthy", "Hazardous"]
 
 
-def evaluate_by_level(val: pd.DataFrame, test: pd.DataFrame, model) -> list[dict]:
+def evaluate_by_level(val: pd.DataFrame, test: pd.DataFrame, model, scaler) -> list[dict]:
     rows = []
     for split_name, df in [("val", val), ("test", test)]:
         df = add_pm25_level(df)
-        y_pred_all = model.predict(df[ALL_FEATS])
+        y_pred_all = inv_pred(model, df[ALL_FEATS], scaler)
         df = df.copy()
         df["y_pred"] = y_pred_all
         for level in LEVEL_ORDER:
@@ -206,9 +225,9 @@ def plot_by_level(rows: list[dict]):
 
 # ── 4. By station ──────────────────────────────────────────────────────────────
 
-def evaluate_by_station(test: pd.DataFrame, model) -> list[dict]:
+def evaluate_by_station(test: pd.DataFrame, model, scaler) -> list[dict]:
     rows = []
-    y_pred_all = model.predict(test[ALL_FEATS])
+    y_pred_all = inv_pred(model, test[ALL_FEATS], scaler)
     df = test.copy()
     df["y_pred"] = y_pred_all
     for station, grp in df.groupby("location_name"):
@@ -244,11 +263,11 @@ def plot_by_station(rows: list[dict]):
 
 # ── 5. Error heatmap theo tháng × giờ ─────────────────────────────────────────
 
-def plot_error_heatmap(test: pd.DataFrame, model):
+def plot_error_heatmap(test: pd.DataFrame, model, scaler):
     df = test.copy()
     df["date"] = pd.to_datetime(df["date"])
     df["month"] = df["date"].dt.month
-    df["y_pred"] = model.predict(df[ALL_FEATS])
+    df["y_pred"] = inv_pred(model, df[ALL_FEATS], scaler)
     df["abs_error"] = (df["y_pred"] - df["pm25_target"]).abs()
 
     monthly_mae = df.groupby("month")["abs_error"].mean().reindex(range(1, 13))
@@ -291,30 +310,31 @@ def main():
 
     val  = pd.read_parquet(FEATURES_DIR / "val.parquet")
     test = pd.read_parquet(FEATURES_DIR / "test.parquet")
-    model = load_model("lgbm_exp3_best")
+    model  = load_model("lgbm_exp3_best")
+    scaler = load_scaler()
     logger.info(f"Val {len(val):,} | Test {len(test):,}")
 
     all_rows = []
 
     logger.info("\n── Overall ─────────────────────────────────────────────")
-    all_rows += evaluate_overall(val, test, model)
+    all_rows += evaluate_overall(val, test, model, scaler)
 
     logger.info("\n── By season ───────────────────────────────────────────")
-    season_rows = evaluate_by_season(val, test, model)
+    season_rows = evaluate_by_season(val, test, model, scaler)
     all_rows += season_rows
     plot_by_season(season_rows)
 
     logger.info("\n── By pollution level ──────────────────────────────────")
-    level_rows = evaluate_by_level(val, test, model)
+    level_rows = evaluate_by_level(val, test, model, scaler)
     all_rows += level_rows
     plot_by_level(level_rows)
 
     logger.info("\n── By station (test only) ──────────────────────────────")
-    station_rows = evaluate_by_station(test, model)
+    station_rows = evaluate_by_station(test, model, scaler)
     plot_by_station(station_rows)
 
     logger.info("\n── Error by month ──────────────────────────────────────")
-    plot_error_heatmap(test, model)
+    plot_error_heatmap(test, model, scaler)
 
     # Save full report
     df_report = pd.DataFrame(all_rows)

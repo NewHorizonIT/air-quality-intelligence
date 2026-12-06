@@ -18,6 +18,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import shap
+from sklearn.preprocessing import RobustScaler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,24 +41,34 @@ plt.rcParams.update({
 })
 
 TEMPORAL = [
-    "pm25_lag1", "pm25_lag2", "pm25_lag3", "pm25_lag7",
-    "pm25_roll7_mean", "pm25_roll14_mean", "pm25_roll30_mean",
+    "pm25_lag1", "pm25_lag2", "pm25_lag3", "pm25_lag7", "pm25_lag14",
+    "pm25_roll7_mean", "pm25_roll14_mean", "pm25_roll30_mean", "pm25_roll60_mean",
     "pm25_roll7_std",  "pm25_roll14_std",
     "month_sin", "month_cos", "dow_sin", "dow_cos",
     "season_winter", "season_spring", "season_monsoon",
+    "days_to_diwali",
 ]
 WEATHER    = ["temperature", "wind_speed", "wind_direction", "precipitation", "humidity", "et0"]
 INDUSTRIAL = ["dist_nearest_plant_km", "capacity_weighted_dist", "n_plants_50km"]
-ALL_FEATS  = TEMPORAL + WEATHER + INDUSTRIAL
+ANOMALY    = ["covid_lockdown"]
+NEXT_DAY   = ["wind_speed_nextday", "precipitation_nextday", "temperature_nextday"]
+ALL_FEATS  = TEMPORAL + WEATHER + INDUSTRIAL + ANOMALY + NEXT_DAY
 
 GROUP_COLOR = {}
 for f in TEMPORAL:    GROUP_COLOR[f] = "#2166ac"
 for f in WEATHER:     GROUP_COLOR[f] = "#35978f"
 for f in INDUSTRIAL:  GROUP_COLOR[f] = "#d6604d"
+for f in ANOMALY:     GROUP_COLOR[f] = "#7b2d8b"
+for f in NEXT_DAY:    GROUP_COLOR[f] = "#e08214"
 
 
 def load_model(name: str):
     with open(MODELS_DIR / f"{name}.pkl", "rb") as f:
+        return pickle.load(f)
+
+
+def load_scaler() -> RobustScaler:
+    with open(MODELS_DIR / "target_scaler.pkl", "rb") as f:
         return pickle.load(f)
 
 
@@ -67,7 +78,8 @@ def main():
 
     val  = pd.read_parquet(FEATURES_DIR / "val.parquet")
     test = pd.read_parquet(FEATURES_DIR / "test.parquet")
-    model = load_model("lgbm_exp3_best")
+    model  = load_model("lgbm_exp3_best")
+    scaler = load_scaler()
 
     # Dùng val + test để SHAP có đủ coverage
     df_eval = pd.concat([val, test], ignore_index=True)
@@ -78,6 +90,8 @@ def main():
     logger.info("Computing SHAP values (TreeExplainer)...")
     explainer   = shap.TreeExplainer(model)
     shap_values = explainer.shap_values(X)
+    # Convert SHAP values từ scaled space → µg/m³ (nhân với IQR của scaler)
+    shap_values = shap_values * scaler.scale_[0]
     logger.info("  ✓ SHAP computed")
 
     # ── 1. Feature importance (mean |SHAP|) ───────────────────────────────────
@@ -169,13 +183,15 @@ def main():
         "Temporal":   np.abs(shap_values[:, [ALL_FEATS.index(f) for f in TEMPORAL]]).mean(axis=0).sum(),
         "Weather":    np.abs(shap_values[:, [ALL_FEATS.index(f) for f in WEATHER]]).mean(axis=0).sum(),
         "Industrial": np.abs(shap_values[:, [ALL_FEATS.index(f) for f in INDUSTRIAL]]).mean(axis=0).sum(),
+        "Anomaly":    np.abs(shap_values[:, [ALL_FEATS.index(f) for f in ANOMALY]]).mean(axis=0).sum(),
+        "Next-Day":   np.abs(shap_values[:, [ALL_FEATS.index(f) for f in NEXT_DAY]]).mean(axis=0).sum(),
     }
     total = sum(group_contrib.values())
 
-    fig, ax = plt.subplots(figsize=(6, 5))
+    fig, ax = plt.subplots(figsize=(7, 5))
     groups = list(group_contrib.keys())
     vals   = [group_contrib[g] for g in groups]
-    colors = ["#2166ac", "#35978f", "#d6604d"]
+    colors = ["#2166ac", "#35978f", "#d6604d", "#7b2d8b", "#e08214"]
 
     bars = ax.bar(groups, vals, color=colors, width=0.5)
     for bar, val in zip(bars, vals):

@@ -30,14 +30,22 @@ FEATURES_DIR = ROOT / "data" / "features"
 MODELS_DIR   = ROOT / "models"
 
 FEATURE_COLS = [
-    "pm25_lag1", "pm25_lag2", "pm25_lag3", "pm25_lag7",
-    "pm25_roll7_mean", "pm25_roll14_mean", "pm25_roll30_mean",
+    "pm25_lag1", "pm25_lag2", "pm25_lag3", "pm25_lag7", "pm25_lag14",
+    "pm25_roll7_mean", "pm25_roll14_mean", "pm25_roll30_mean", "pm25_roll60_mean",
     "pm25_roll7_std", "pm25_roll14_std",
+    "pm25_roll7_max",
+    "pm25_delta1", "pm25_delta7",
     "month_sin", "month_cos", "dow_sin", "dow_cos",
     "season_winter", "season_spring", "season_monsoon",
+    "diwali_countdown", "diwali_fallout",
+    "city_pm25_lag1",
     "temperature", "wind_speed", "wind_direction",
     "precipitation", "humidity", "et0",
+    "blh", "ventilation_coeff", "is_stagnant", "is_low_blh",
     "dist_nearest_plant_km", "capacity_weighted_dist", "n_plants_50km",
+    "covid_lockdown",
+    "wind_speed_nextday", "precipitation_nextday", "temperature_nextday",
+    "stubble_wind", "stubble_season",
 ]
 
 

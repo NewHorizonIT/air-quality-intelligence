@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 ROOT = Path(__file__).parents[2]
 RAW_DIR = ROOT / "data" / "raw"
 CACHE_DIR = ROOT / "data" / ".cache"
-DATE_FROM = "2022-01-01"
+DATE_FROM = "2018-01-01"
 DATE_TO = "2025-12-31"
 
 
