@@ -1,0 +1,12 @@
+split,group,subgroup,MAE,RMSE,R2,N
+val,overall,all,32.433,53.067,0.6834,10065
+test,overall,all,22.2,35.269,0.8101,14399
+test,season,Winter,41.727,56.197,0.649,1941
+test,season,Spring,19.179,29.049,0.3264,4026
+test,season,Monsoon,8.832,12.121,0.5142,5377
+test,season,Autumn,37.304,49.856,0.6915,3055
+test,level,Good,13.863,22.66,-42.6409,284
+test,level,Moderate,10.215,15.18,-7.3216,3244
+test,level,Unhealthy,11.747,17.057,-1.2048,5052
+test,level,Very Unhealthy,30.205,41.514,-2.7119,3049
+test,level,Hazardous,47.865,61.525,0.1578,2688
