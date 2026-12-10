@@ -2,7 +2,7 @@
 api/main.py — FastAPI backend cho Air Quality Intelligence Demo.
 
 Luồng dữ liệu khi khởi động:
-  1. Load models/lgbm_exp3_best.pkl (LightGBM tốt nhất, Optuna-tuned, 29 features)
+  1. Load models/lgbm_final.pkl (LightGBM final, Optuna-tuned, 40 features, no sample weight)
   2. Load models/target_scaler.pkl  (RobustScaler dùng để inverse-transform output)
   3. Đọc data/features/test.parquet (Q4-2025)
   4. Chạy model.predict() → inverse_transform(scaler) → µg/m³ → lưu vào df["predicted"]
@@ -38,12 +38,11 @@ logger = logging.getLogger(__name__)
 
 # ── Đường dẫn tệp ──────────────────────────────────────────────────────────
 ROOT         = Path(__file__).resolve().parent.parent
-MODEL_PATH   = ROOT / "models" / "lgbm_exp3_best.pkl"
+MODEL_PATH   = ROOT / "models" / "lgbm_final.pkl"
 SCALER_PATH  = ROOT / "models" / "target_scaler.pkl"
 TEST_PATH    = ROOT / "data" / "features" / "test.parquet"
 
-# ── Danh sách 32 features theo đúng thứ tự model kỳ vọng ─────────────────
-# Phải khớp với EXPERIMENTS["exp3"] trong src/models/train_lgbm.py
+# ── Danh sách 40 features — khớp với lgbm_final.feature_name_ ────────────
 MODEL_FEATS = [
     # Temporal lag (5)
     "pm25_lag1", "pm25_lag2", "pm25_lag3", "pm25_lag7", "pm25_lag14",
@@ -61,14 +60,11 @@ MODEL_FEATS = [
     "season_winter", "season_spring", "season_monsoon",
     # Diwali asymmetric features
     "diwali_countdown", "diwali_fallout",
-    # City-wide background signal
-    "city_pm25_lag1",
     # Weather features (ngày D)
     "temperature", "wind_speed", "wind_direction",
     "precipitation", "humidity", "et0",
-    "blh",
     # Derived weather
-    "ventilation_coeff", "is_stagnant", "is_low_blh",
+    "ventilation_coeff", "is_stagnant",
     # Industrial proximity features (static per station)
     "dist_nearest_plant_km", "capacity_weighted_dist", "n_plants_50km",
     # Anomaly flag
@@ -116,7 +112,7 @@ def _confidence_interval(predicted_pm25: float, month: int) -> tuple[float, floa
 # Startup: load model + data vào singleton module-level
 # Làm 1 lần khi uvicorn import module này — không làm lại per request.
 # ══════════════════════════════════════════════════════════════════════════════
-print("[api] Loading lgbm_exp3_best.pkl …")
+print("[api] Loading lgbm_final.pkl …")
 with open(MODEL_PATH, "rb") as fh:
     _model = pickle.load(fh)
 
