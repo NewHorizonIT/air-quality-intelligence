@@ -9,6 +9,11 @@ Requires:
 
 Output:
     data/external/weather.parquet
+    data/raw/weather_chunks/<lat>_<lon>/<start>_<end>.parquet  (resumable cache)
+
+Requests are split per ERA5 grid cell (0.25°) and per calendar year, so
+stations sharing a cell are fetched once and a run interrupted by the
+Open-Meteo daily quota resumes where it stopped.
 
 Columns: date, location_name, latitude, longitude,
          temperature, wind_speed, wind_direction, precipitation,
@@ -17,6 +22,7 @@ Columns: date, location_name, latitude, longitude,
 
 import json
 import logging
+import sys
 import time
 from pathlib import Path
 
@@ -40,6 +46,10 @@ DATE_FROM = "2018-01-01"
 DATE_TO = "2025-12-31"
 
 OM_URL = "https://archive-api.open-meteo.com/v1/era5"
+CHUNK_DIR = ROOT / "data" / "raw" / "weather_chunks"  # resumable per-cell/year cache
+GRID_DEG = 0.25         # ERA5 resolution
+REQUEST_SLEEP_S = 2.0   # pause between chunk requests
+MAX_429_RETRIES = 5     # for minutely/hourly limits (daily limit stops the run)
 
 # Daily variables available in ERA5 archive
 DAILY_VARS = [
@@ -57,32 +67,76 @@ HOURLY_VARS = [
 ]
 
 
+OUT_COLS = [
+    "date", "location_name", "latitude", "longitude",
+    "temperature", "wind_speed", "wind_direction", "precipitation",
+    "humidity", "et0", "blh",
+]
+
+
+class DailyLimitExceeded(RuntimeError):
+    """Open-Meteo daily quota hit — stop and resume tomorrow."""
+
+
 def build_client() -> openmeteo_requests.Client:
+    # 429 is handled in fetch_chunk() (daily vs. minutely limits differ),
+    # so only transient server errors are retried here.
     session = requests.Session()
     retry = Retry(
-        total=10,
-        backoff_factor=2.0,          # waits: 2s, 4s, 8s, 16s, 32s …
-        status_forcelist=[429, 500, 502, 503, 504],
+        total=5,
+        backoff_factor=2.0,
+        status_forcelist=[500, 502, 503, 504],
         allowed_methods=["GET"],
-        respect_retry_after_header=True,
     )
     session.mount("https://", HTTPAdapter(max_retries=retry))
     return openmeteo_requests.Client(session=session)
 
 
-def fetch_station(
-    om: openmeteo_requests.Client, name: str, lat: float, lon: float
+def snap_to_grid(lat: float, lon: float) -> tuple[float, float]:
+    """ERA5 returns the nearest 0.25° cell; stations sharing a cell share data."""
+    return round(lat / GRID_DEG) * GRID_DEG, round(lon / GRID_DEG) * GRID_DEG
+
+
+def year_chunks(date_from: str, date_to: str) -> list[tuple[str, str]]:
+    start, end = pd.Timestamp(date_from), pd.Timestamp(date_to)
+    chunks = []
+    for year in range(start.year, end.year + 1):
+        c_start = max(start, pd.Timestamp(f"{year}-01-01"))
+        c_end = min(end, pd.Timestamp(f"{year}-12-31"))
+        chunks.append((c_start.strftime("%Y-%m-%d"), c_end.strftime("%Y-%m-%d")))
+    return chunks
+
+
+def _call_api(om: openmeteo_requests.Client, params: dict):
+    for attempt in range(1, MAX_429_RETRIES + 1):
+        try:
+            return om.weather_api(OM_URL, params=params)[0]
+        except openmeteo_requests.OpenMeteoRequestsError as e:
+            msg = str(e)
+            if "Daily API request limit" in msg:
+                raise DailyLimitExceeded(msg) from e
+            if "limit exceeded" in msg.lower():  # minutely / hourly limit
+                wait = 65 * attempt
+                logger.warning(f"  Rate limited ({msg[-80:]}) — sleeping {wait}s")
+                time.sleep(wait)
+                continue
+            raise
+    raise RuntimeError(f"Still rate limited after {MAX_429_RETRIES} retries")
+
+
+def fetch_chunk(
+    om: openmeteo_requests.Client, lat: float, lon: float, start: str, end: str
 ) -> pd.DataFrame:
     params = {
         "latitude": lat,
         "longitude": lon,
-        "start_date": DATE_FROM,
-        "end_date": DATE_TO,
+        "start_date": start,
+        "end_date": end,
         "daily": DAILY_VARS,
         "hourly": HOURLY_VARS,
         "timezone": "Asia/Kolkata",
     }
-    response = om.weather_api(OM_URL, params=params)[0]
+    response = _call_api(om, params)
 
     # --- Daily ---
     daily = response.Daily()
@@ -104,7 +158,7 @@ def fetch_station(
     )
     df["date"] = pd.to_datetime(df["date"]).dt.normalize()
 
-    # --- Hourly humidity → daily mean ---
+    # --- Hourly humidity / BLH → daily mean ---
     hourly = response.Hourly()
     hourly_dates = pd.date_range(
         start=pd.Timestamp(hourly.Time(), unit="s"),
@@ -123,27 +177,25 @@ def fetch_station(
         humidity=("humidity", "mean"),
         blh=("blh", "mean"),
     )
+    return df.merge(hourly_daily, on="date", how="left")
 
-    df = df.merge(hourly_daily, on="date", how="left")
-    df["location_name"] = name
-    df["latitude"] = lat
-    df["longitude"] = lon
 
-    return df[
-        [
-            "date",
-            "location_name",
-            "latitude",
-            "longitude",
-            "temperature",
-            "wind_speed",
-            "wind_direction",
-            "precipitation",
-            "humidity",
-            "et0",
-            "blh",
-        ]
-    ]
+def fetch_cell(om: openmeteo_requests.Client, lat: float, lon: float) -> pd.DataFrame:
+    """Fetch one grid cell year by year; each year is cached so reruns resume."""
+    cell_dir = CHUNK_DIR / f"{lat:.2f}_{lon:.2f}"
+    cell_dir.mkdir(parents=True, exist_ok=True)
+    frames = []
+    for start, end in year_chunks(DATE_FROM, DATE_TO):
+        path = cell_dir / f"{start}_{end}.parquet"
+        if path.exists():
+            frames.append(pd.read_parquet(path))
+            continue
+        logger.info(f"    chunk {start} → {end}")
+        df = fetch_chunk(om, lat, lon, start, end)
+        df.to_parquet(path, index=False)
+        frames.append(df)
+        time.sleep(REQUEST_SLEEP_S)
+    return pd.concat(frames, ignore_index=True)
 
 
 def load_station_coords() -> list[dict]:
@@ -174,15 +226,31 @@ def main():
         f"Fetching weather for {len(stations)} stations ({DATE_FROM} → {DATE_TO})"
     )
 
+    # Group stations by ERA5 grid cell so each cell is fetched once
+    cells: dict[tuple[float, float], list[dict]] = {}
+    for st in stations:
+        cells.setdefault(snap_to_grid(st["lat"], st["lon"]), []).append(st)
+    logger.info(
+        f"{len(stations)} stations → {len(cells)} ERA5 cells × "
+        f"{len(year_chunks(DATE_FROM, DATE_TO))} yearly chunks"
+    )
+
     om = build_client()
     frames = []
-    for i, s in enumerate(stations, 1):
-        logger.info(
-            f"[{i}/{len(stations)}] {s['name']} ({s['lat']:.4f}, {s['lon']:.4f})"
-        )
-        df = fetch_station(om, s["name"], s["lat"], s["lon"])
-        frames.append(df)
-        time.sleep(1.0)  # 1 req/s — tránh 429 từ Open-Meteo free tier
+    for i, ((lat, lon), members) in enumerate(sorted(cells.items()), 1):
+        logger.info(f"[{i}/{len(cells)}] cell ({lat:.2f}, {lon:.2f}) — {len(members)} stations")
+        try:
+            cell_df = fetch_cell(om, lat, lon)
+        except DailyLimitExceeded as e:
+            logger.error(f"Open-Meteo daily limit hit: {e}")
+            logger.error("Progress saved in data/raw/weather_chunks/ — rerun tomorrow to resume.")
+            sys.exit(2)
+        for st in members:
+            df = cell_df.copy()
+            df["location_name"] = st["name"]
+            df["latitude"] = st["lat"]
+            df["longitude"] = st["lon"]
+            frames.append(df[OUT_COLS])
 
     weather = pd.concat(frames, ignore_index=True)
     weather["date"] = pd.to_datetime(weather["date"])

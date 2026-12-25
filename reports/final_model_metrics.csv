@@ -1,12 +1,12 @@
 split,group,subgroup,MAE,RMSE,R2,N
-val,overall,all,32.433,53.067,0.6834,10065
-test,overall,all,22.2,35.269,0.8101,14399
-test,season,Winter,41.727,56.197,0.649,1941
-test,season,Spring,19.179,29.049,0.3264,4026
-test,season,Monsoon,8.832,12.121,0.5142,5377
-test,season,Autumn,37.304,49.856,0.6915,3055
-test,level,Good,13.863,22.66,-42.6409,284
-test,level,Moderate,10.215,15.18,-7.3216,3244
-test,level,Unhealthy,11.747,17.057,-1.2048,5052
-test,level,Very Unhealthy,30.205,41.514,-2.7119,3049
-test,level,Hazardous,47.865,61.525,0.1578,2688
+val,overall,all,32.324,53.391,0.6795,10186
+test,overall,all,22.764,35.669,0.8049,14399
+test,season,Winter,42.147,55.65,0.6493,1941
+test,season,Spring,18.816,28.63,0.3456,4026
+test,season,Monsoon,8.952,12.261,0.5029,5377
+test,season,Autumn,39.961,51.809,0.6669,3055
+test,level,Good,13.558,21.815,-39.4453,284
+test,level,Moderate,10.012,14.859,-6.9737,3244
+test,level,Unhealthy,11.918,16.861,-1.1545,5052
+test,level,Very Unhealthy,31.533,42.251,-2.846,3050
+test,level,Hazardous,49.348,62.427,0.1121,2687
